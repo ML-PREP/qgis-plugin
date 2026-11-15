@@ -11,6 +11,7 @@ from qgis.PyQt import QtCore, QtWidgets
 from qgis.core import QgsFeatureRequest, QgsVectorLayer
 
 from .qt_helpers import disable_wheel_scroll
+from .responsive_columns import compact_combo
 from .roi import ADMIN_LEVELS, RoiSelection, label_choices
 
 DEFAULT_LEVEL = "Municipality"
@@ -111,7 +112,12 @@ class RoiSelector(QtCore.QObject):
         ui.ComboBox_ROI_Level.setCurrentText(DEFAULT_LEVEL)
 
         ui.Label_Name = QtWidgets.QLabel("Select Name:", box)
-        ui.ComboBox_ROI_Name = QtWidgets.QComboBox(box)
+        # Labels carry their parents ("Poblacion, Makilala, Cotabato"); without
+        # compacting, the longest one set the width of the whole input column.
+        ui.ComboBox_ROI_Name = compact_combo(QtWidgets.QComboBox(box))
+        # The unit and its municipality come first and tell same-named units
+        # apart, so a long label loses its end, not its middle.
+        ui.ComboBox_ROI_Name.view().setTextElideMode(QtCore.Qt.ElideRight)
         ui.ComboBox_ROI_Name.setEditable(False)
 
         disable_wheel_scroll(ui.ComboBox_ROI_Level)

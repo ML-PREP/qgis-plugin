@@ -27,11 +27,13 @@ DISTRIBUTION = {
     "cv2": "opencv-python",
     "PIL": "pillow",
     "yaml": "pyyaml",
+    "skimage": "scikit-image",
 }
 
 # Modules supplied by the plugin itself or by the interpreter, not by pip.
 # "rasters" is depzone/rasters.py, imported by its sibling prep.py.
-LOCAL_MODULES = {"py_files", "MLPREP_Plugin_v3_Final", "rasters"}
+# "landslide_masks" is landslide_masks.py, imported by landslide_worker.py.
+LOCAL_MODULES = {"py_files", "MLPREP_Plugin_v3_Final", "rasters", "landslide_masks"}
 
 
 def third_party(names):
@@ -108,6 +110,7 @@ def test_go_embedded_script_imports_are_declared(var_name):
     "script,requirements",
     [
         ("landslide_worker.py", "requirements_ls.txt"),
+        ("landslide_masks.py", "requirements_ls.txt"),
         ("pinn_inference.py", "requirements_eil.txt"),
         ("headless_model.py", "requirements_eil.txt"),
         # Depositional-zone stage: every script the deposition worker runs.

@@ -1,8 +1,16 @@
-"""Three resizable columns that reflow to two on narrow screens.
+"""Resizable columns that reflow on narrow screens.
+
+ResponsiveColumns (EIL tab), three columns:
 
     wide     | primary | secondary | tertiary |
     stacked  | primary | secondary |
              |         | tertiary  |
+
+ResponsiveSplit (Landslide tab), two panels:
+
+    wide     | first | second |
+    stacked  | first  |
+             | second |
 
 Columns sit in splitters, so the user can still drag the dividers. Each
 column is a QScrollArea that never scrolls sideways: its minimum width tracks
@@ -10,7 +18,7 @@ its content's, and the layout switches to the stacked form whenever three
 columns would not fit side by side.
 """
 
-from qgis.PyQt.QtCore import QEvent, QObject, Qt
+from qgis.PyQt.QtCore import QEvent, QObject, QSize, Qt
 from qgis.PyQt.QtWidgets import QComboBox, QHBoxLayout, QScrollArea, QSplitter, QWidget
 
 MODE_WIDE = "wide"
@@ -119,6 +127,71 @@ class ResponsiveColumns(QWidget):
             self._stack.show()
             self._outer.setSizes(_split(width, STACKED_PROPORTIONS))
             self._stack.setSizes(_split(max(self.height(), 1), (1, 1)))
+        self.mode = mode
+
+
+class ResponsiveSplit(QWidget):
+    """Two panels side by side, or stacked (first on top) when they do not fit.
+
+    The panels sit in a splitter, so the user can still drag the divider. The
+    splitter is not in a layout: a side-by-side splitter would otherwise make
+    the window's minimum width the sum of both panels, and the window could
+    never shrink far enough to stack them again.
+    """
+
+    def __init__(self, first, second, parent=None, proportions=(1, 1)):
+        """`proportions`: first : second, across when wide and down when stacked."""
+        super().__init__(parent)
+        self._panels = (first, second)
+        self._proportions = proportions
+        self.mode = None
+
+        self._splitter = QSplitter(Qt.Horizontal, self)
+        self._splitter.setChildrenCollapsible(False)
+        for panel in self._panels:
+            self._splitter.addWidget(panel)
+        # A panel's minimum width can grow after the first resize (e.g. once
+        # _ContentWidthTracker measures its content); re-check the fit then.
+        self._splitter.installEventFilter(self)
+
+        self._apply(MODE_STACKED)
+
+    def eventFilter(self, watched, event):
+        if event.type() == QEvent.LayoutRequest:
+            self.updateGeometry()
+            self._reflow()
+        return False
+
+    def minimumSizeHint(self):
+        """The stacked form's minimum: the widest panel, both panels tall."""
+        handle = self._splitter.handleWidth()
+        width = max(_minimum_width(panel) for panel in self._panels)
+        height = sum(panel.minimumSizeHint().height() for panel in self._panels)
+        return QSize(width, height + handle)
+
+    def _wide_minimum(self):
+        handle = self._splitter.handleWidth()
+        return sum(_minimum_width(panel) for panel in self._panels) + handle
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._splitter.setGeometry(self.rect())
+        self._reflow()
+
+    def _reflow(self):
+        fits = self.width() >= self._wide_minimum()
+        mode = MODE_WIDE if fits else MODE_STACKED
+        if mode != self.mode:
+            self._apply(mode)
+
+    def _apply(self, mode):
+        if mode == MODE_WIDE:
+            self._splitter.setOrientation(Qt.Horizontal)
+            sizes = _split(max(self.width(), 1), self._proportions)
+        else:
+            self._splitter.setOrientation(Qt.Vertical)
+            sizes = _split(max(self.height(), 1), self._proportions)
+        self._splitter.setSizes(sizes)
         self.mode = mode
 
 

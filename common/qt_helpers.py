@@ -50,6 +50,22 @@ def project_raster_layers():
     ]
 
 
+class _FitOnResize(QtCore.QObject):
+    def eventFilter(self, view, event):
+        if event.type() == QtCore.QEvent.Resize and view.scene():
+            view.fitInView(view.scene().itemsBoundingRect(), Qt.KeepAspectRatio)
+        return False
+
+
+def keep_fitted(graphics_view):
+    """Refit `graphics_view`'s picture whenever the view is resized.
+
+    render_preview fits once, at the size the view had then; when the panels
+    reflow, the picture would otherwise stay small or overflow.
+    """
+    graphics_view.installEventFilter(_FitOnResize(graphics_view))
+
+
 def render_preview(file_path, graphics_view, is_raster=False):
     """Render a layer to an image and show it fitted in `graphics_view`."""
     if is_raster:

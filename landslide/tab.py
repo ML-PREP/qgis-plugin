@@ -3,7 +3,6 @@
 import os
 import shutil
 import subprocess
-import tempfile
 
 from qgis.PyQt import QtCore, QtWidgets
 from qgis.PyQt.QtWidgets import QFileDialog, QMainWindow, QMessageBox
@@ -11,18 +10,49 @@ from qgis.PyQt.QtWidgets import QFileDialog, QMainWindow, QMessageBox
 from .. import platform_utils as pu
 from ..common import paths
 from ..common.qgis_layers import add_raster_layer
-from ..common.qt_helpers import render_preview
+from ..common.qt_helpers import disable_wheel_scroll, keep_fitted, render_preview
 from ..common.roi_selector import RoiSelector
 from ..landslide_mainwindow import Ui_MainWindow as Ui_Landslide
 from .detection import (
+    METHODS,
     DetectionRequest,
     build_detection_command,
     detection_environment,
+    method_by_key,
+    new_result_path,
     parse_worker_result,
+    required_model_files,
 )
+from .result_map import LANDSLIDE_COLOR, ResultMap
 
-RESULT_FILENAME = "temp_landslide_result.tif"
-ROI_PANEL_POSITION = 2
+# Below the title, the Detection Algorithm box and the File Inputs box.
+ROI_PANEL_POSITION = 3
+
+POST_EVENT_LABEL = "Post-Event (S2):"
+# The CNN reads all 12 Sentinel-2 bands; Otsu needs only NIR and red.
+POST_EVENT_LABEL_CNN = "Post-Event (S2 12-Band):"
+
+# (row, column, row span, column span) of each preview box.
+PREVIEW_CELLS_WITH_PRE_EVENT = (
+    ("GroupBox_Pre_Event", (0, 0, 1, 1)),
+    ("GroupBox_Post_Event", (0, 1, 1, 1)),
+    ("GroupBox_DEM_2", (1, 0, 1, 1)),
+    ("GroupBox_Slope", (1, 1, 1, 1)),
+    ("GroupBox_ROI", (2, 0, 1, 2)),
+)
+PREVIEW_CELLS_WITHOUT_PRE_EVENT = (
+    ("GroupBox_Post_Event", (0, 0, 1, 1)),
+    ("GroupBox_DEM_2", (0, 1, 1, 1)),
+    ("GroupBox_Slope", (1, 0, 1, 1)),
+    ("GroupBox_ROI", (1, 1, 1, 1)),
+)
+PREVIEW_VIEWS = (
+    "GraphicsView_Pre_Event",
+    "GraphicsView_Post_Event",
+    "GraphicsView_DEM_2",
+    "GraphicsView_Slope",
+    "GraphicsView_ROI",
+)
 
 
 class LandslideTab(QtCore.QObject):
@@ -31,13 +61,22 @@ class LandslideTab(QtCore.QObject):
         self._window = window
         self._venv_python = pu.venv_python("ls_detect_env")
         self._result_path = None
+        self._result_method = None
 
-        # The Designer form is laid out on a throwaway main window; its panels
-        # are then re-parented into this tab's container.
+        # The Designer form is laid out on a throwaway main window; its central
+        # widget becomes the tab page.
         self.ui = Ui_Landslide()
         self._form_host = QMainWindow()
         self.ui.setupUi(self._form_host)
-        self.widget = self._build_container()
+        self.widget = self.ui.centralwidget
+        self.result_map = ResultMap(
+            self.ui.MapCanvas_Result, self.ui.Label_Basemap_Attribution, parent=self
+        )
+        self.ui.Label_Result_Legend.setText(
+            f'<span style="color:{LANDSLIDE_COLOR}">■</span> Landslide'
+        )
+        for name in PREVIEW_VIEWS:
+            keep_fitted(getattr(self.ui, name))
 
         self.ui.Label_ROI.setText("LULC Shapefile:")
         self.ui.GroupBox_ROI.setTitle("LULC Preview")
@@ -49,25 +88,56 @@ class LandslideTab(QtCore.QObject):
             parent=self,
         )
 
+        self._populate_methods()
         self._connect_signals()
+        self._on_method_changed()
 
-    def _build_container(self):
-        container = QtWidgets.QWidget()
-        layout = QtWidgets.QHBoxLayout(container)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(0)
-        layout.addWidget(self.ui.Widget_Map_Area, stretch=3)
-        layout.addWidget(self.ui.scrollArea, stretch=1)
-        return container
+    def _populate_methods(self):
+        for method in METHODS:
+            self.ui.ComboBox_Method.addItem(method.label, method.key)
+        disable_wheel_scroll(self.ui.ComboBox_Method)
 
     def _connect_signals(self):
+        self.ui.ComboBox_Method.currentIndexChanged.connect(self._on_method_changed)
         self.ui.PushButton_ROI.clicked.connect(self._select_lulc_file)
         self.ui.PushButton_DEM.clicked.connect(self._select_dem_file)
+        self.ui.PushButton_Sentinel_2_Pre_Event.clicked.connect(
+            self._select_pre_event_file
+        )
         self.ui.PushButton_Sentinel_2_Post_Event.clicked.connect(
             self._select_post_event_file
         )
         self.ui.Button_Detect.clicked.connect(self.run_detection)
         self.ui.Button_Save.clicked.connect(self.save_result)
+
+    # ------------------------------------------------------------------
+    # Detection method
+    # ------------------------------------------------------------------
+    def _method(self):
+        return method_by_key(self.ui.ComboBox_Method.currentData())
+
+    def _on_method_changed(self, _index=None):
+        """Shows the Pre-Event input and preview only when the method reads it."""
+        method = self._method()
+        self.ui.Label_Sentinel_2_Pre_Event.setVisible(method.needs_pre_event)
+        self.ui.Widget_Sentinel_2_Pre_Event.setVisible(method.needs_pre_event)
+        self.ui.Label_Sentinel_2_Post_Event.setText(
+            POST_EVENT_LABEL_CNN if method.needs_model else POST_EVENT_LABEL
+        )
+        self._place_previews(method.needs_pre_event)
+
+    def _place_previews(self, with_pre_event):
+        layout = self.ui.gridLayout_Preview
+        for name, _cell in PREVIEW_CELLS_WITH_PRE_EVENT:
+            layout.removeWidget(getattr(self.ui, name))
+        cells = (
+            PREVIEW_CELLS_WITH_PRE_EVENT
+            if with_pre_event
+            else PREVIEW_CELLS_WITHOUT_PRE_EVENT
+        )
+        for name, cell in cells:
+            layout.addWidget(getattr(self.ui, name), *cell)
+        self.ui.GroupBox_Pre_Event.setVisible(with_pre_event)
 
     # ------------------------------------------------------------------
     # Inputs and previews
@@ -88,6 +158,12 @@ class LandslideTab(QtCore.QObject):
             self.ui.PTE_DEM.setPlainText(filename)
             render_preview(filename, self.ui.GraphicsView_DEM_2, is_raster=True)
             self._preview_slope(filename)
+
+    def _select_pre_event_file(self):
+        filename = self._open_file("Select Pre-Event", "Tiff (*.tif)")
+        if filename:
+            self.ui.PTE_Sentinel_2_Pre_Event.setPlainText(filename)
+            render_preview(filename, self.ui.GraphicsView_Pre_Event, is_raster=True)
 
     def _select_post_event_file(self):
         filename = self._open_file("Select Post-Event", "Tiff (*.tif)")
@@ -124,38 +200,23 @@ class LandslideTab(QtCore.QObject):
         if not boundary:
             return None
 
+        method = self._method()
         dem = self.ui.PTE_DEM.toPlainText()
         after = self.ui.PTE_Sentinel_2_Post_Event.toPlainText()
-        if not all([dem, after]):
-            QMessageBox.warning(
-                self._window,
-                "Missing Inputs",
-                "Please select DEM and Sentinel-2 Post-Event files. LULC is optional.",
-            )
+        before = (
+            self.ui.PTE_Sentinel_2_Pre_Event.toPlainText()
+            if method.needs_pre_event
+            else ""
+        )
+        if not self._inputs_given(method, dem, before, after):
             return None
-
-        if not os.path.exists(self._venv_python):
-            QMessageBox.critical(
-                self._window,
-                "Config Error",
-                f"Virtual Environment Python not found at:\n{self._venv_python}",
-            )
-            return None
-
-        if not (
-            os.path.exists(paths.LANDSLIDE_MODEL)
-            and os.path.exists(paths.LANDSLIDE_NORM_STATS)
-        ):
-            QMessageBox.critical(
-                self._window,
-                "Model Missing",
-                "Ensure 'best.keras' and 'norm_stats.json' are placed in the "
-                "'model' folder.",
-            )
+        if not self._can_run(method):
             return None
 
         return DetectionRequest(
+            method=method,
             dem=dem,
+            before=before,
             after=after,
             lulc=self.ui.PTE_ROI.toPlainText() or "None",
             roi_path=boundary["path"],
@@ -164,13 +225,54 @@ class LandslideTab(QtCore.QObject):
             filter_val=self.roi.choice.pcode if self.roi.choice else "",
         )
 
+    def _inputs_given(self, method, dem, before, after):
+        if not all([dem, after]):
+            QMessageBox.warning(
+                self._window,
+                "Missing Inputs",
+                "Please select DEM and Sentinel-2 Post-Event files. LULC is optional.",
+            )
+            return False
+        if method.needs_pre_event and not before:
+            QMessageBox.warning(
+                self._window,
+                "Missing Inputs",
+                f"{method.label} needs a Sentinel-2 Pre-Event file.",
+            )
+            return False
+        return True
+
+    def _can_run(self, method):
+        """Whether the detection environment and the method's model are in place."""
+        if not os.path.exists(self._venv_python):
+            QMessageBox.critical(
+                self._window,
+                "Config Error",
+                f"Virtual Environment Python not found at:\n{self._venv_python}",
+            )
+            return False
+
+        missing = [p for p in required_model_files(method) if not os.path.exists(p)]
+        if missing:
+            QMessageBox.critical(
+                self._window,
+                "Model Missing",
+                f"{method.label} needs these model files, which are missing:\n"
+                + "\n".join(missing)
+                + "\n\nOtsu's Method Only runs without them.",
+            )
+            return False
+        return True
+
     def run_detection(self):
         request = self._build_request()
         if request is None:
             return
 
-        output_path = os.path.join(tempfile.gettempdir(), RESULT_FILENAME)
+        output_path = new_result_path(request.method)
         command = build_detection_command(self._venv_python, request, output_path)
+        # The basemap alone until the new result is in.
+        self.result_map.clear()
 
         QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
         try:
@@ -185,13 +287,13 @@ class LandslideTab(QtCore.QObject):
                     self._window, "Error", f"Process failed.\n{process.stderr}"
                 )
                 return
-            self._show_result(process.stdout)
+            self._show_result(process.stdout, request.method)
         except Exception as e:
             QMessageBox.critical(self._window, "System Error", str(e))
         finally:
             QtWidgets.QApplication.restoreOverrideCursor()
 
-    def _show_result(self, stdout):
+    def _show_result(self, stdout, method):
         try:
             result = parse_worker_result(stdout)
         except ValueError:
@@ -208,16 +310,24 @@ class LandslideTab(QtCore.QObject):
             )
             return
 
+        notes = "".join(f"\n\n{w}" for w in result.get("warnings", []))
         QMessageBox.information(
-            self._window, "Success", "Detection Complete! You can now click SAVE."
+            self._window,
+            "Success",
+            f"Detection Complete ({method.label})! You can now click SAVE.{notes}",
         )
         mask_path = result.get("output_mask")
         self._result_path = mask_path
+        self._result_method = method
 
-        # The prediction goes only to the isolated Results viewer.
         if mask_path and os.path.exists(mask_path):
-            render_preview(mask_path, self.ui.GraphicsView_Result, is_raster=True)
-            add_raster_layer(mask_path, "Landslide Result (Preview)")
+            if not self.result_map.show_mask(mask_path):
+                QMessageBox.warning(
+                    self._window,
+                    "Result Map",
+                    f"QGIS could not read the result to display it:\n{mask_path}",
+                )
+            add_raster_layer(mask_path, f"Landslide Result ({method.label})")
 
     def save_result(self):
         if not self._result_path or not os.path.exists(self._result_path):
@@ -233,7 +343,7 @@ class LandslideTab(QtCore.QObject):
             QtCore.QStandardPaths.writableLocation(
                 QtCore.QStandardPaths.DocumentsLocation
             ),
-            f"{safe_name}_Landslide.tif",
+            f"{safe_name}_{self._result_method.key}_Landslide.tif",
         )
         filename, _ = QFileDialog.getSaveFileName(
             self._window, "Save Landslide Mask", default_path, "Tiff Files (*.tif)"

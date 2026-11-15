@@ -44,19 +44,32 @@ window (`app/main_window.py`) with three tabs.
 
 #### 1. Landslide Detection — `landslide/`
 
-Detects landslide scars from post-event imagery with a Keras segmentation model.
-It needs **no external programs**, only its Python environment.
+Detects landslide scars from Sentinel-2 imagery. It needs **no external
+programs**, only its Python environment.
 
 | Panel | Contents |
 |---|---|
-| **File Inputs** | DEM (`.tif`), LULC shapefile (`.shp`), post-event Sentinel-2 image (`.tif`) |
+| **Detection Algorithm** | *Ensemble (Otsu + CNN)* (default), *Otsu's Method Only* or *CNN Deep Learning Only* |
+| **File Inputs** | DEM (`.tif`), LULC shapefile (`.shp`), pre-event Sentinel-2 image (`.tif`, Otsu and Ensemble only), post-event Sentinel-2 image (`.tif`) |
 | **Region of Interest** | Admin-boundary picker (province / municipality) from `roi_data/` |
-| **Input Previews** | Post-event image, DEM, slope (computed with QGIS Processing) and LULC |
-| **Final Landslide Result** | The detected mask, with **DETECT** and **SAVE** buttons |
+| **Input Previews** | Pre-event image (Otsu and Ensemble only), post-event image, DEM, slope (computed with QGIS Processing) and LULC |
+| **Final Landslide Result** | Map of the detected mask (red) over an Esri World Imagery satellite basemap; drag to pan, scroll to zoom. **DETECT** and **SAVE** sit below the inputs. |
 
-**DETECT** runs `landslide_worker.py` in the `ls_detect_env` virtualenv with
-the model in `model_lsi/default/` (`best.keras` + `norm_stats.json`).
-**SAVE** writes the mask as a GeoTIFF.
+| Algorithm | How it detects | Needs |
+|---|---|---|
+| **Otsu** | NDVI drop between the pre- and post-event images, cut at Otsu's threshold, on steep high ground only (>= 50 m elevation, >= 20 % slope) | Pre- and post-event images (12-band, or a NIR/red/green composite) |
+| **CNN** | Keras segmentation model in `model_lsi/default/` (`best.keras` + `norm_stats.json`) | 12-band post-event image and the model files |
+| **Ensemble** | The cells both flag | Both of the above |
+
+The map sits beside the inputs, or above them when the window is too narrow
+for both (`ResponsiveSplit` in `common/responsive_columns.py`); the inputs
+column never scrolls sideways. The basemap streams tiles from
+`server.arcgisonline.com`, so it needs internet; offline, the mask still draws
+on a dark background.
+
+**DETECT** runs `landslide_worker.py` in the `ls_detect_env` virtualenv; the
+array maths it shares with the tests is in `landslide_masks.py`. Otsu runs
+without the model files. **SAVE** writes the mask as a GeoTIFF.
 
 #### 2. EIL Detection — `eil/`
 
@@ -151,6 +164,7 @@ MLPREP_Plugin_v4/
 ├── env_setup.py             Virtualenv creation and pip install
 ├── grass_gate.py, grass_addons.py   GRASS setup dialog and addon install/check
 ├── landslide_worker.py      Detection worker (runs in ls_detect_env)
+├── landslide_masks.py       Its numpy maths: NDVI, Otsu change mask, ensemble
 ├── pinn_inference.py, grid_inference.py   PINN workers (run in venv)
 ├── requirements_ls.txt      → ~/.mlprep_envs/ls_detect_env
 ├── requirements_eil.txt     → ~/.mlprep_envs/venv
@@ -229,7 +243,7 @@ requirements file triggers a reinstall.
 
 | Environment | Requirements file | Runs | Packages |
 |---|---|---|---|
-| `ls_detect_env` | `requirements_ls.txt` | `landslide_worker.py` | numpy, rasterio, geopandas, pyogrio, shapely, tensorflow |
+| `ls_detect_env` | `requirements_ls.txt` | `landslide_worker.py` | numpy, rasterio, geopandas, pyogrio, shapely, scikit-image, tensorflow |
 | `venv` | `requirements_eil.txt` | Go engine's embedded `zonal_grid.py`, `pinn_inference.py`, `grid_inference.py`, ML-DFI steps | rasterio, geopandas, pyogrio, shapely, rasterstats, numpy, scipy, pandas, tensorflow, scikit-learn, xgboost, joblib, keras-tuner, imbalanced-learn, scikeras, matplotlib, seaborn, contextily |
 
 Inside the QGIS process the plugin uses `qgis.core`, `qgis.PyQt`,
