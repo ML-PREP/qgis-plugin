@@ -14,12 +14,20 @@
       "description": "PINN susceptibility for earthquake-induced landslides, accounting for rainfall."
     },
     {
+      "id": "grid-v2-9-primary",
+      "name": "Grid Model v2-9, primary data (25 m cells)",
+      "kind": "grid",
+      "path": "grid_v2-9-primary",
+      "cell_size_m": 25,
+      "description": "PINN susceptibility on a 25 m grid (no slope units or zonal statistics); mean of 5 cross-validation folds, trained 2026-12-02 in mlprep/notebooks/cotabato_grid_v2-9.ipynb (outputs/obj2/wetness/v4-Fixed-Recharge/grid/r_t_ratio/dimensional-feature-lambda/soil_conditioned_v2-9) on the primary IMERG precipitation and cm soil thickness. Precipitation raster in mm/hr, soil thickness in cm. Its fos_layer feeds the depositional zone's source mask."
+    },
+    {
       "id": "grid-v2-9",
-      "name": "Grid Model v2-9 (25 m cells)",
+      "name": "Grid Model v2-9, legacy data (25 m cells)",
       "kind": "grid",
       "path": "grid_v2-9-fixed-recharge",
       "cell_size_m": 25,
-      "description": "PINN susceptibility on a 25 m grid (no slope units or zonal statistics); mean of 5 cross-validation folds, trained in mlprep/notebooks/cotabato_grid_v2-9.ipynb (outputs/obj2/wetness/v4-Fixed-Recharge/grid/soil_conditioned_v2-9). Its fos_layer feeds the depositional zone's source mask."
+      "description": "Earlier grid model (2026-10-27), trained on the legacy Makilala precipitation and soil thickness; kept for comparison. Same inputs and units as the primary-data grid model (precipitation mm/hr, soil thickness cm). Mean of 5 cross-validation folds, trained in mlprep/notebooks/cotabato_grid_v2-9.ipynb (outputs/obj2/wetness/v4-Fixed-Recharge/grid/soil_conditioned_v2-9). Its fos_layer feeds the depositional zone's source mask."
     }
   ]
 }

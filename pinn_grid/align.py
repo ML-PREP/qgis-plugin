@@ -10,6 +10,13 @@ the zonal statistic:
     coarser than the cell (SoilGrids, PGA) bilinear
     categorical (soil type)                mode (majority), never interpolated
 
+A raster in degrees (e.g. IMERG precipitation at 0.09 deg, about 10 km) is
+compared with the cell in metres, so it is bilinear like any coarse raster.
+Precipitation and soil thickness are first edge-filled (FILL_NODATA_PX source
+pixels, NaN counted as a gap), as mlprep did for the training grid. Values stay
+in the source units (Prc mm/hr, SoilThc cm): check_source_units range-checks the
+gridded rasters and pinn_grid/features.py converts them (py_files/units.py).
+
 Only band 1 of each raster is used, as the slope-unit route does.
 """
 
@@ -22,16 +29,26 @@ import numpy as np
 import rasterio
 from affine import Affine
 from rasterio.enums import Resampling
+from rasterio.fill import fillnodata
 from rasterio.vrt import WarpedVRT
 from rasterio.windows import Window
 from rasterio.windows import transform as window_transform
 
-from .inputs import SOIL_TYPE_INPUT
+from py_files.units import UNIT_RULES, check_source_values
+
+from .inputs import MODEL_COLUMNS, SOIL_TYPE_INPUT
 
 FLOAT_NODATA = -9999.0
+FILL_NODATA = -32768.0  # sentinel of fill_edge_nodata's float32 copy
 WARP_MEM_LIMIT_MB = 512
 CATEGORICAL_INPUTS = frozenset({SOIL_TYPE_INPUT})
 METRE_UNITS = frozenset({"metre", "meter", "m"})
+METRES_PER_DEGREE = 111_320.0  # equatorial; longitude scales by cos(latitude)
+# Source pixels of nodata filled next to valid data before gridding, as
+# mlprep's align_rasters_to_dem.py --fill-nodata did for the training grid.
+FILL_NODATA_PX = {"Prc": 3, "SoilThc": 3}
+# Inputs whose source unit py_files/units.py governs -> their model column.
+UNIT_INPUTS = {name: column for name, column in MODEL_COLUMNS.items() if column in UNIT_RULES}
 
 
 class GridError(ValueError):
@@ -75,8 +92,61 @@ def resampling_for(name, path, cell_size):
     if name in CATEGORICAL_INPUTS:
         return Resampling.mode
     with rasterio.open(path) as src:
-        source_res = max(abs(src.res[0]), abs(src.res[1]))
+        source_res = source_resolution_m(src)
     return Resampling.average if source_res < cell_size else Resampling.bilinear
+
+
+def source_resolution_m(src):
+    """Coarser pixel side of an open raster, in metres even when its CRS is in degrees.
+
+    The cell size is in metres; a raster in degrees compared as-is would look
+    finer than any cell and be block-averaged instead of bilinear.
+    """
+    res_x, res_y = abs(src.res[0]), abs(src.res[1])
+    if src.crs is None or not src.crs.is_geographic:
+        return max(res_x, res_y)
+    centre_lat = math.radians((src.bounds.top + src.bounds.bottom) / 2)
+    return max(res_x * METRES_PER_DEGREE * math.cos(centre_lat), res_y * METRES_PER_DEGREE)
+
+
+def fill_edge_nodata(src_path, max_px, out_path):
+    """Float32 copy of band 1 with gaps within `max_px` pixels of valid data filled.
+
+    A gap is a nodata pixel or a NaN (some rasters store NaN with no nodata tag).
+    """
+    with rasterio.open(src_path) as src:
+        band = src.read(1, masked=True).astype("float32")
+        profile = {**src.profile, "driver": "GTiff", "dtype": "float32",
+                   "nodata": FILL_NODATA, "count": 1}
+    valid = ~np.ma.getmaskarray(band) & np.isfinite(band.filled(np.nan))
+    values = np.where(valid, band.filled(FILL_NODATA), FILL_NODATA).astype("float32")
+    filled = fillnodata(values, mask=valid.astype("uint8"),
+                        max_search_distance=max_px, smoothing_iterations=0)
+    with rasterio.open(out_path, "w", **profile) as dst:
+        dst.write(filled, 1)
+    return out_path
+
+
+def check_source_units(gridded):
+    """Raise ValueError unless the gridded Prc / SoilThc look like mm/hr / cm.
+
+    Checked over the whole raster, not per strip, so a dry or thin-soil strip
+    cannot trip the guard. Inputs that are not in `gridded` are skipped.
+    """
+    for name, column in UNIT_INPUTS.items():
+        if name not in gridded:
+            continue
+        with rasterio.open(gridded[name]) as src:
+            values = src.read(1, masked=True).compressed()
+        check_source_values(column, values, source=f"{name} raster {gridded[name]}")
+
+
+def _source_for_gridding(name, path, out_dir):
+    """`path`, or its edge-filled copy in `out_dir` for the FILL_NODATA_PX inputs."""
+    if name not in FILL_NODATA_PX:
+        return path
+    return fill_edge_nodata(path, FILL_NODATA_PX[name],
+                            os.path.join(out_dir, f"_{name}_source_filled.tif"))
 
 
 def resolve_nodata(src):
@@ -125,19 +195,27 @@ def grid_inputs(rasters, grid, out_dir, workers, chunk_rows, on_done=lambda _nam
     """
     threads = max(1, workers // max(1, len(rasters)))
     jobs = {
-        name: (path, os.path.join(out_dir, f"{name}.tif"), resampling_for(name, path, grid.transform.a))
+        name: (_source_for_gridding(name, path, out_dir), os.path.join(out_dir, f"{name}.tif"),
+               resampling_for(name, path, grid.transform.a))
         for name, path in rasters.items()
     }
-    with ThreadPoolExecutor(max_workers=max(1, min(workers, len(jobs)))) as pool:
-        futures = {
-            pool.submit(grid_raster, src, grid, out, resampling, threads, chunk_rows): name
-            for name, (src, out, resampling) in jobs.items()
-        }
-        for future in as_completed(futures):
-            name = futures[future]
-            try:
-                future.result()
-            except Exception as exc:
-                raise GridError(f"Could not grid the {name} raster: {exc}") from exc
-            on_done(name)
+    # Edge-filled source copies: needed only while gridding.
+    temporaries = [src for name, (src, _out, _rs) in jobs.items() if src != rasters[name]]
+    try:
+        with ThreadPoolExecutor(max_workers=max(1, min(workers, len(jobs)))) as pool:
+            futures = {
+                pool.submit(grid_raster, src, grid, out, resampling, threads, chunk_rows): name
+                for name, (src, out, resampling) in jobs.items()
+            }
+            for future in as_completed(futures):
+                name = futures[future]
+                try:
+                    future.result()
+                except Exception as exc:
+                    raise GridError(f"Could not grid the {name} raster: {exc}") from exc
+                on_done(name)
+    finally:
+        for path in temporaries:
+            if os.path.exists(path):
+                os.remove(path)
     return {name: out for name, (_src, out, _rs) in jobs.items()}

@@ -2,18 +2,12 @@
 
 import os
 
-from qgis.PyQt import QtCore, QtWidgets
+from qgis.PyQt import QtCore
 from qgis.PyQt.QtCore import Qt
-from qgis.PyQt.QtGui import QColor, QPixmap
-from qgis.core import (
-    QgsMapRendererParallelJob,
-    QgsMapSettings,
-    QgsProject,
-    QgsRasterLayer,
-    QgsVectorLayer,
-)
+from qgis.core import QgsProject, QgsRasterLayer
 
-FALLBACK_PREVIEW_SIZE = QtCore.QSize(200, 200)
+# Set on a scene holding a notice rather than a picture: it is not refitted.
+PLACEHOLDER_PROPERTY = "mlprepPlaceholder"
 
 
 def disable_wheel_scroll(combobox):
@@ -50,31 +44,22 @@ def project_raster_layers():
     ]
 
 
-def render_preview(file_path, graphics_view, is_raster=False):
-    """Render a layer to an image and show it fitted in `graphics_view`."""
-    if is_raster:
-        layer = QgsRasterLayer(file_path, "preview")
-    else:
-        layer = QgsVectorLayer(file_path, "preview", "ogr")
+class _FitOnResize(QtCore.QObject):
+    def eventFilter(self, view, event):
+        scene = view.scene()
+        if (
+            event.type() == QtCore.QEvent.Resize
+            and scene
+            and not scene.property(PLACEHOLDER_PROPERTY)
+        ):
+            view.fitInView(scene.itemsBoundingRect(), Qt.KeepAspectRatio)
+        return False
 
-    if not layer.isValid():
-        return
 
-    settings = QgsMapSettings()
-    settings.setLayers([layer])
-    settings.setBackgroundColor(QColor(255, 255, 255, 0))
-    settings.setExtent(layer.extent())
+def keep_fitted(graphics_view):
+    """Refit `graphics_view`'s picture whenever the view is resized.
 
-    view_size = graphics_view.size()
-    if view_size.width() <= 0:
-        view_size = FALLBACK_PREVIEW_SIZE
-    settings.setOutputSize(view_size)
-
-    render_job = QgsMapRendererParallelJob(settings)
-    render_job.start()
-    render_job.waitForFinished()
-
-    scene = QtWidgets.QGraphicsScene()
-    item = scene.addPixmap(QPixmap.fromImage(render_job.renderedImage()))
-    graphics_view.setScene(scene)
-    graphics_view.fitInView(item, Qt.KeepAspectRatio)
+    A preview is fitted once, at the size the view had then; when the panels
+    reflow, the picture would otherwise stay small or overflow.
+    """
+    graphics_view.installEventFilter(_FitOnResize(graphics_view))

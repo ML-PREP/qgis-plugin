@@ -5,16 +5,33 @@ Each entry is an admin unit keyed by its PCODE and labelled with its parents
 """
 
 import os
-from functools import lru_cache
+import threading
+from functools import lru_cache, partial
 
 from qgis.PyQt import QtCore, QtWidgets
 from qgis.core import QgsFeatureRequest, QgsVectorLayer
 
+from .background import BackgroundTask, start
 from .qt_helpers import disable_wheel_scroll
-from .roi import ADMIN_LEVELS, RoiSelection, label_choices
+from .responsive_columns import compact_combo
+from .roi import (
+    ADMIN_LEVELS,
+    RoiSelection,
+    label_choices,
+    search_entries,
+    search_labels,
+)
 
 DEFAULT_LEVEL = "Municipality"
 SEARCH_INDEX_DELAY_MS = 100
+# Search once the user pauses rather than on every keystroke.
+SEARCH_DEBOUNCE_MS = 250
+SEARCH_PLACEHOLDER = "Type to search (e.g. Alamada)..."
+SEARCH_LOADING_PLACEHOLDER = "Loading locations..."
+
+# The search index is read on a worker thread while the GUI thread may list a
+# level's names; one reader at a time, so each file is read once.
+_READ_LOCK = threading.Lock()
 
 
 # Both tabs list the same boundary files; read each one once per session.
@@ -50,11 +67,21 @@ def _choices_for(level, config):
     if not config:
         return ()
     try:
-        return _read_choices(
-            level, config["path"], config["col"], config["pcode"], config["parents"]
-        )
+        with _READ_LOCK:
+            return _read_choices(
+                level, config["path"], config["col"], config["pcode"], config["parents"]
+            )
     except Exception:
         return ()
+
+
+def read_search_index(admin_config):
+    """{label: RoiChoice} over every admin unit, across all levels."""
+    index = {}
+    for level, config in admin_config.items():
+        for choice in _choices_for(level, config):
+            index.setdefault(choice.label, choice)
+    return index
 
 
 class RoiSelector(QtCore.QObject):
@@ -78,11 +105,20 @@ class RoiSelector(QtCore.QObject):
         self._ui = ui
         self._admin_config = admin_config
         self._search_index = {}
+        self._search_entries = ()
+        self._is_search_ready = False
 
         self._build_widgets(host_layout, position, title, checkable)
+        self.completer = self._build_completer()
+        self._search_timer = QtCore.QTimer(self)
+        self._search_timer.setSingleShot(True)
+        self._search_timer.setInterval(SEARCH_DEBOUNCE_MS)
+        self._search_timer.timeout.connect(self._run_search)
+        ui.LineEdit_Search.textEdited.connect(self._on_search_edited)
+
         ui.ComboBox_ROI_Level.currentTextChanged.connect(self.populate_names)
         self.populate_names()
-        # Reading every boundary file is slow; let the window paint first.
+        # Let the window paint before the worker starts reading.
         QtCore.QTimer.singleShot(SEARCH_INDEX_DELAY_MS, self.build_search_index)
 
     def _build_widgets(self, host_layout, position, title, checkable):
@@ -103,7 +139,7 @@ class RoiSelector(QtCore.QObject):
 
         ui.Label_Search = QtWidgets.QLabel("Search Location:", box)
         ui.LineEdit_Search = QtWidgets.QLineEdit(box)
-        ui.LineEdit_Search.setPlaceholderText("Type to search (e.g. Alamada)...")
+        ui.LineEdit_Search.setPlaceholderText(SEARCH_LOADING_PLACEHOLDER)
 
         ui.Label_Level = QtWidgets.QLabel("Select Level:", box)
         ui.ComboBox_ROI_Level = QtWidgets.QComboBox(box)
@@ -111,7 +147,12 @@ class RoiSelector(QtCore.QObject):
         ui.ComboBox_ROI_Level.setCurrentText(DEFAULT_LEVEL)
 
         ui.Label_Name = QtWidgets.QLabel("Select Name:", box)
-        ui.ComboBox_ROI_Name = QtWidgets.QComboBox(box)
+        # Labels carry their parents ("Poblacion, Makilala, Cotabato"); without
+        # compacting, the longest one set the width of the whole input column.
+        ui.ComboBox_ROI_Name = compact_combo(QtWidgets.QComboBox(box))
+        # The unit and its municipality come first and tell same-named units
+        # apart, so a long label loses its end, not its middle.
+        ui.ComboBox_ROI_Name.view().setTextElideMode(QtCore.Qt.ElideRight)
         ui.ComboBox_ROI_Name.setEditable(False)
 
         disable_wheel_scroll(ui.ComboBox_ROI_Level)
@@ -177,24 +218,64 @@ class RoiSelector(QtCore.QObject):
         for choice in _choices_for(self.level, config):
             combo.addItem(choice.label, choice)
 
-    def build_search_index(self):
-        """Autocomplete over every admin unit's label, across all levels."""
-        index = {}
-        for level, config in self._admin_config.items():
-            for choice in _choices_for(level, config):
-                index.setdefault(choice.label, choice)
-        self._search_index = index
+    # ------------------------------------------------------------------
+    # Search
+    # ------------------------------------------------------------------
+    @property
+    def is_search_ready(self):
+        return self._is_search_ready
 
-        completer = QtWidgets.QCompleter(list(index), self._ui.LineEdit_Search)
-        completer.setCaseSensitivity(QtCore.Qt.CaseInsensitive)
-        completer.setFilterMode(QtCore.Qt.MatchContains)
-        self._ui.LineEdit_Search.setCompleter(completer)
-        completer.activated.connect(self._on_search_selected)
+    def _build_completer(self):
+        """A popup listing the matches _run_search finds.
+
+        Attached with setWidget, not QLineEdit.setCompleter: the line edit
+        would otherwise have the completer filter its model on every keystroke.
+        """
+        line_edit = self._ui.LineEdit_Search
+        completer = QtWidgets.QCompleter(QtCore.QStringListModel(self), line_edit)
+        completer.setCompletionMode(QtWidgets.QCompleter.UnfilteredPopupCompletion)
+        completer.setWidget(line_edit)
+        completer.activated[str].connect(self._on_search_selected)
+        return completer
+
+    def build_search_index(self):
+        """Read every admin unit's label on a worker thread."""
+        task = BackgroundTask(
+            "Indexing ROI locations",
+            lambda _task: read_search_index(self._admin_config),
+        )
+        task.succeeded.connect(self._on_search_index)
+        task.failed.connect(partial(self._on_search_index, {}))
+        start(task)
+
+    def _on_search_index(self, index, _error=None):
+        self._search_index = index
+        self._search_entries = search_entries(index)
+        self._is_search_ready = True
+        self._ui.LineEdit_Search.setPlaceholderText(SEARCH_PLACEHOLDER)
+        # Text typed while the index loaded is searched now.
+        if self._ui.LineEdit_Search.text():
+            self._run_search()
+
+    def _on_search_edited(self, _text):
+        self._search_timer.start()
+
+    def _run_search(self):
+        if not self._is_search_ready:
+            return
+        matches = search_labels(self._search_entries, self._ui.LineEdit_Search.text())
+        self.completer.model().setStringList(list(matches))
+        if matches:
+            self.completer.complete()
+        else:
+            self.completer.popup().hide()
 
     def _on_search_selected(self, text):
         choice = self._search_index.get(text)
         if not choice:
             return
+        self._search_timer.stop()
+        self._ui.LineEdit_Search.setText(text)
         self._ui.ComboBox_ROI_Level.setCurrentText(choice.level)
         combo = self._ui.ComboBox_ROI_Name
         index = combo.findText(choice.label)

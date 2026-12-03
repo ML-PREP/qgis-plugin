@@ -6,4 +6,6 @@ rasterio
 geopandas
 pyogrio
 shapely
+# threshold_otsu for the Otsu detection method
+scikit-image
 tensorflow

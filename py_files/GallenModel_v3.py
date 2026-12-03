@@ -1,3 +1,5 @@
+import math
+
 import tensorflow as tf
 from tensorflow.keras import layers
 import numpy as np
@@ -295,6 +297,16 @@ class FOSConsistencyLoss(tf.keras.layers.Layer):
         self.add_metric(loss, name="fos_loss", aggregation="mean")
         return final
     
+# Log-uniform bounds on the per-pixel R/T ratio when WetnessRatioLayer(r_t_bound=
+# "log_uniform"). Makilala's terrain index log1p(A)/sin(theta) spans ~8-1000 (median 34),
+# so with m = tanh(r_t * TI): r_t = 1e-5 still gives m ~ 0.01 at TI = 1000, r_t = 1 gives
+# m ~ 1 at TI = 8, and the initial r_t = sqrt(1e-5 * 1) ~ 3e-3 gives m ~ 0.1 at the
+# median -- in range everywhere, and not saturated at initialisation.
+RT_RATIO_MIN = 1e-5
+RT_RATIO_MAX = 1.0
+RT_RATIO_BOUNDS = ("none", "log_uniform")
+
+
 @tf.keras.utils.register_keras_serializable()
 class WetnessRatioLayer(tf.keras.layers.Layer):
     """Wetness index from a PER-PIXEL recharge-to-transmissivity ratio (R/T).
@@ -321,9 +333,15 @@ class WetnessRatioLayer(tf.keras.layers.Layer):
     This layer holds NO trainable weights of its own — R comes in pre-computed
     (bounded here) and T comes from ``k`` and ``soil_thickness``.
 
-    Input:  [r_raw (batch,1), contributing_area (m²), soil_thickness (m),
-             slope (deg), k (m/hr from HydraulicConductivityLayerV3)]
-    Output: m ∈ [0, 1]
+    Input:  [r_raw (batch,1), contributing_area (m²), slope (deg)]
+    Output: m = tanh(r_t · TI), TI = log1p(A) / sin θ
+
+    ``r_t_bound`` decides what r_t is:
+      - "log_uniform" (new models): r_t = exp(log r_min + (log r_max - log r_min)·
+        sigmoid(r_raw)) > 0, so m ∈ [0, 1). Use RT_RATIO_MIN / RT_RATIO_MAX.
+      - "none" (default, for checkpoints saved before 2026-11-16 that have no
+        ``r_t_bound`` in their config): r_t = r_raw, unbounded, so m ∈ (-1, 1) and
+        is negative wherever the head outputs a negative logit (unphysical).
 
     NOTE: with ``use_log_area=True`` (default) the contributing area is compressed
     with log1p — matching WetnessLayer, whose docstring explains that raw A pegs
@@ -332,32 +350,42 @@ class WetnessRatioLayer(tf.keras.layers.Layer):
     ``use_log_area=False`` to use A directly as written in the formula.
     """
 
-    def __init__(self, r_min=1e-5, r_max=1e-1, use_log_area=True, **kwargs):
+    def __init__(self, r_min=1e-5, r_max=1e-1, use_log_area=True, r_t_bound="none", **kwargs):
         kwargs.setdefault("name", "wetness_ratio_layer")
         super(WetnessRatioLayer, self).__init__(**kwargs)
+        if r_t_bound not in RT_RATIO_BOUNDS:
+            raise ValueError(f"r_t_bound must be one of {RT_RATIO_BOUNDS}, got {r_t_bound!r}")
+        if r_t_bound == "log_uniform" and not 0.0 < r_min < r_max:
+            raise ValueError(f"need 0 < r_min < r_max, got r_min={r_min}, r_max={r_max}")
         self.r_min = r_min
         self.r_max = r_max
         self.use_log_area = use_log_area
+        self.r_t_bound = r_t_bound
+
+    def bounded_ratio(self, r_raw):
+        """r_t from the head's raw output, per ``r_t_bound``."""
+        if self.r_t_bound == "none":
+            return r_raw
+        log_min, log_max = math.log(self.r_min), math.log(self.r_max)
+        return tf.exp(log_min + (log_max - log_min) * tf.nn.sigmoid(r_raw))
 
     def call(self, inputs):
-        r_raw, contributing_area, soil_thickness, slope, k = (
-            inputs[0], inputs[1], inputs[2], inputs[3], inputs[4]
-        )
-        # k arrives as (batch,) from HydraulicConductivityLayerV3; match (batch,1).
-        k = tf.expand_dims(k, -1)
+        r_raw, contributing_area, slope = inputs[0], inputs[1], inputs[2]
+        r_t = self.bounded_ratio(r_raw)
         # Convert slope degrees -> radians; floor sin to avoid divide-by-zero on flats.
         slope_rad = slope * 0.017453292519943295
         sin_slope = tf.maximum(tf.math.sin(slope_rad), 1e-6)
         # Per-pixel recharge R (m/hr): free logit bounded log-uniformly into
         # [r_min, r_max] so equal steps in r_raw are equal ratio steps in R.
-        log_min = tf.math.log(tf.constant(self.r_min, dtype=tf.float32))
-        log_max = tf.math.log(tf.constant(self.r_max, dtype=tf.float32))
-        r = tf.exp(log_min + (log_max - log_min) * tf.nn.sigmoid(r_raw))
+        # log_min = tf.math.log(tf.constant(self.r_min, dtype=tf.float32))
+        # log_max = tf.math.log(tf.constant(self.r_max, dtype=tf.float32))
+        # r = tf.exp(log_min + (log_max - log_min) * tf.nn.sigmoid(r_raw))
         # Per-pixel transmissivity T = K · soil_thickness (m²/hr); floor to avoid /0.
-        t = tf.maximum(k * soil_thickness, 1e-10)
+        # t = tf.maximum(k * soil_thickness, 1e-10)
         area = tf.math.log1p(contributing_area) if self.use_log_area else contributing_area
-        m = (r / t) * area / sin_slope
-        m = tf.clip_by_value(m, 0.0, 1.0)
+        x = r_t * (area / sin_slope)
+        # m = tf.clip_by_value(m, 0.0, 1.0)
+        m = tf.tanh(x)
         return m
 
     def get_config(self):
@@ -366,6 +394,7 @@ class WetnessRatioLayer(tf.keras.layers.Layer):
             "r_min": self.r_min,
             "r_max": self.r_max,
             "use_log_area": self.use_log_area,
+            "r_t_bound": self.r_t_bound,
         })
         return config
 
@@ -628,6 +657,56 @@ class WetnessLayerDimensional(tf.keras.layers.Layer):
     def from_config(cls, config):
         return cls(**config)
 
+@tf.keras.utils.register_keras_serializable()
+class WetnessLayerDimensionalFeatureLambda(tf.keras.layers.Layer):
+    def __init__(self,lambda_init, recharge_unit, lambda_min = 0, lambda_max = 1, **kwargs):
+        super().__init__(**kwargs)
+
+        # Validation
+        # if recharge_unit not in RECHARGE_UNIT_TO_M_PER_HR:
+        #     raise ValueError(f"recharge_unit must be one of {list(RECHARGE_UNIT_TO_M_PER_HR.keys())}, got {recharge_unit!r}")
+        self.u_lambda_init = lambda_init
+        self.lambda_min = lambda_min
+        self.lambda_max = lambda_max
+        self.recharge_unit = recharge_unit
+
+        self.hidden = [tf.keras.layers.Dense(16, activation='relu') for i in range(5)]
+    def build(self, input_shape):
+        x_shape = input_shape[5]
+        n_features = x_shape[-1]
+        
+        self.n_features = n_features
+
+        self.output_head = tf.keras.layers.Dense(self.n_features, activation='relu')
+
+        shape = x_shape
+
+        for layer in self.hidden:
+            layer.build(shape)
+            shape = layer.compute_output_shape(shape)
+
+        self.output_head.build(shape)
+        self.w_lambda = self.add_weight(name="w_lambda", shape=(n_features, 1), initializer="zeros", trainable=True)
+        self.b_lambda = self.add_weight(name="b_lambda", shape=(1,), initializer=tf.keras.initializers.Constant(self.u_lambda_init), trainable=True)
+       
+        
+    def call(self, inputs):
+        prec, contributing_factor, soil_thickness, slope, k, x = inputs
+        
+        #A hidden dense layer for (batch, 16) input to learn a feature-based lambda
+        for layer in self.hidden:
+            x = layer(x)
+
+        #Output head that produces (batch, n_features)
+        x = self.output_head(x)
+
+        #(batch, n_features) x (n_features, 1) weight vector
+        z = tf.matmul(x, self.w_lambda) + self.b_lambda  #Outputshape (batch, 1). Each cell has its own z value
+
+        #Every row in a batch have its own scale (each cell have their own scale)        
+        scale = self.lambda_min + (self.lambda_max - self.lambda_min) * tf.nn.sigmoid(z)
+        r = prec * RECHARGE_UNIT_TO_M_PER_HR["mm/month"]
+        return steady_state_saturation(r, contributing_factor, soil_thickness=soil_thickness, slope=slope, k=k, cell_size_m=5.0, min_soil_thickness_m=0.5, scale=scale, saturation="sigmoid")
 
 @tf.keras.utils.register_keras_serializable()
 class WetnessLayerFixedRecharge(tf.keras.layers.Layer):
@@ -1077,15 +1156,26 @@ class DisplacementLayerRainFallV3(tf.keras.layers.Layer):
     (large cohesion term) rather than a division by zero. It defaults to 0.5 m to
     match ``WetnessLayerDimensional`` / ``WetnessLayerFixedRecharge``, so both layers
     see the SAME thickness for the same unit -- which is the whole point of this layer.
+
+    ``constant_thickness_m`` (default None = per-unit H) instead fixes the slab at one
+    depth for every cell, e.g. 5.0 m: a failure plane at a chosen depth rather than at
+    the soil-bedrock interface. The ``soil_thickness`` input is then ignored here (it
+    still drives the wetness layer, so m = h_w/H stays a fraction of the full column).
     """
 
-    def __init__(self, min_thickness_m=0.5, unit_weight_scale=1.0, acpg_clamp="hard", **kwargs):
+    def __init__(self, min_thickness_m=0.5, unit_weight_scale=1.0, acpg_clamp="hard",
+                 constant_thickness_m=None, **kwargs):
         kwargs.setdefault("name", "displacement_rainfall_v3")
         super(DisplacementLayerRainFallV3, self).__init__(**kwargs)
         if acpg_clamp not in ACPG_CLAMPS:
             raise ValueError(f"acpg_clamp must be one of {ACPG_CLAMPS}, got {acpg_clamp!r}")
         self.acpg_clamp = acpg_clamp
         self.min_thickness_m = min_thickness_m
+        if constant_thickness_m is not None and not float(constant_thickness_m) > 0.0:
+            raise ValueError(
+                f"constant_thickness_m must be a positive depth in m or None, got {constant_thickness_m!r}"
+            )
+        self.constant_thickness_m = None if constant_thickness_m is None else float(constant_thickness_m)
         # Multiplier taking the bulk input to kN/m^3. 1.0 (default) = the input is
         # already a unit weight, as in SU_17's BUK_mean. SoilGrids bulk density in
         # cg/cm^3 needs BULK_UNIT_TO_KN_M3["cg/cm3"]; fed raw it makes gamma ~10x too
@@ -1102,8 +1192,12 @@ class DisplacementLayerRainFallV3(tf.keras.layers.Layer):
         cohesion_t = cohesion_t * 1000.0            # kPa -> Pa
         bulk_density = bulk_density * self.unit_weight_scale * 1000.0  # -> kN/m^3 -> N/m^3
 
-        # The one substantive change from v1: H per unit, not the 3.33 m constant.
-        thickness = tf.maximum(soil_thickness, self.min_thickness_m)
+        # The one substantive change from v1: H per unit, not the 3.33 m constant
+        # (or the caller's constant slab depth, broadcast to the per-unit shape).
+        if self.constant_thickness_m is not None:
+            thickness = tf.fill(tf.shape(soil_thickness), self.constant_thickness_m)
+        else:
+            thickness = tf.maximum(soil_thickness, self.min_thickness_m)
 
         cohesion_t = tf.expand_dims(cohesion_t, 1)
         friction_angle = tf.expand_dims(friction_angle, 1)
@@ -1141,9 +1235,39 @@ class DisplacementLayerRainFallV3(tf.keras.layers.Layer):
             "min_thickness_m": self.min_thickness_m,
             "unit_weight_scale": self.unit_weight_scale,
             "acpg_clamp": self.acpg_clamp,
+            "constant_thickness_m": self.constant_thickness_m,
         })
         return config
 
     @classmethod
     def from_config(cls, config):
         return cls(**config)
+
+
+GRAVITY_M_S2 = 9.81
+
+
+@tf.keras.utils.register_keras_serializable()
+class ExceedanceLayer(tf.keras.layers.Layer):
+    """Exceedance = critical acceleration - PGA, both in g.
+
+    Input:  [ac (m/s^2), pga (g)] -- ac is the relu'd critical acceleration
+            DisplacementLayerRainFallV3 returns (0 where FOS < 1); pga is the raw
+            PGA model input the displacement layer also reads.
+    Output: ac/g - pga (g). Negative = the shaking exceeds what the slope can resist,
+            so Newmark displacement occurs; positive = margin left before it yields.
+            A statically unstable cell (FOS <= 1, ac = 0) gives -pga.
+
+    A pure function with no weights: it is a diagnostic tap on the physics chain and
+    feeds nothing downstream.
+    """
+
+    def __init__(self, **kwargs):
+        kwargs.setdefault("name", "exceedance")
+        super().__init__(**kwargs)
+
+    def call(self, inputs):
+        ac, pga = inputs
+        ac = tf.reshape(ac, [-1, 1])
+        pga = tf.reshape(tf.cast(pga, ac.dtype), [-1, 1])
+        return ac / GRAVITY_M_S2 - pga

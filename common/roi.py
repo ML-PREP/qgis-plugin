@@ -93,6 +93,31 @@ def label_choices(level, rows):
     return tuple(sorted(choices, key=lambda c: c.label))
 
 
+# Fewer letters match most of the country's ~44k units, which tells the user
+# nothing; more than SEARCH_RESULT_LIMIT suggestions are never read.
+MIN_SEARCH_CHARS = 2
+SEARCH_RESULT_LIMIT = 50
+
+
+def search_entries(labels):
+    """(casefolded label, label) pairs, folded once rather than per keystroke."""
+    return tuple((label.casefold(), label) for label in labels)
+
+
+def search_labels(entries, query, limit=SEARCH_RESULT_LIMIT):
+    """Labels containing `query`, ignoring case; those starting with it first."""
+    needle = query.strip().casefold()
+    if len(needle) < MIN_SEARCH_CHARS:
+        return ()
+    starts, contains = [], []
+    for folded, label in entries:
+        if folded.startswith(needle):
+            starts.append(label)
+        elif needle in folded:
+            contains.append(label)
+    return tuple((starts + contains)[:limit])
+
+
 def attribute_filter(column, value):
     """`"column" = 'value'`, valid as both a QGIS expression and OGR SQL."""
     escaped = str(value).replace("'", "''")
