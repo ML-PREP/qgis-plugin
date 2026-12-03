@@ -2,15 +2,16 @@
 
 import os
 import shutil
-import subprocess
+from functools import partial
 
-from qgis.PyQt import QtCore, QtWidgets
+from qgis.PyQt import QtCore
 from qgis.PyQt.QtWidgets import QFileDialog, QMainWindow, QMessageBox
 
 from .. import platform_utils as pu
 from ..common import paths
 from ..common.qgis_layers import add_raster_layer
-from ..common.qt_helpers import disable_wheel_scroll, keep_fitted, render_preview
+from ..common.preview import PreviewLoader, slope_raster
+from ..common.qt_helpers import disable_wheel_scroll, keep_fitted
 from ..common.roi_selector import RoiSelector
 from ..landslide_mainwindow import Ui_MainWindow as Ui_Landslide
 from .detection import (
@@ -23,7 +24,9 @@ from .detection import (
     parse_worker_result,
     required_model_files,
 )
-from .result_map import LANDSLIDE_COLOR, ResultMap
+from .detection_run import DetectionRun
+from .progress_overlay import ProgressOverlay
+from .result_map import ResultMap
 
 # Below the title, the Detection Algorithm box and the File Inputs box.
 ROI_PANEL_POSITION = 3
@@ -62,6 +65,7 @@ class LandslideTab(QtCore.QObject):
         self._venv_python = pu.venv_python("ls_detect_env")
         self._result_path = None
         self._result_method = None
+        self._run = None
 
         # The Designer form is laid out on a throwaway main window; its central
         # widget becomes the tab page.
@@ -70,13 +74,15 @@ class LandslideTab(QtCore.QObject):
         self.ui.setupUi(self._form_host)
         self.widget = self.ui.centralwidget
         self.result_map = ResultMap(
-            self.ui.MapCanvas_Result, self.ui.Label_Basemap_Attribution, parent=self
+            self.ui.MapCanvas_Result,
+            self.ui.Label_Basemap_Attribution,
+            self.ui.Label_Result_Legend,
+            parent=self,
         )
-        self.ui.Label_Result_Legend.setText(
-            f'<span style="color:{LANDSLIDE_COLOR}">■</span> Landslide'
-        )
+        self.progress = ProgressOverlay(self.ui.MapCanvas_Result)
         for name in PREVIEW_VIEWS:
             keep_fitted(getattr(self.ui, name))
+        self._previews = self._make_previews()
 
         self.ui.Label_ROI.setText("LULC Shapefile:")
         self.ui.GroupBox_ROI.setTitle("LULC Preview")
@@ -91,6 +97,23 @@ class LandslideTab(QtCore.QObject):
         self._populate_methods()
         self._connect_signals()
         self._on_method_changed()
+
+    def _make_previews(self):
+        """A background PreviewLoader per file input."""
+        ui = self.ui
+        return {
+            "lulc": PreviewLoader(ui.GraphicsView_ROI, is_raster=False, parent=self),
+            "dem": PreviewLoader(ui.GraphicsView_DEM_2, is_raster=True, parent=self),
+            "slope": PreviewLoader(
+                ui.GraphicsView_Slope, is_raster=True, derive=slope_raster, parent=self
+            ),
+            "pre_event": PreviewLoader(
+                ui.GraphicsView_Pre_Event, is_raster=True, parent=self
+            ),
+            "post_event": PreviewLoader(
+                ui.GraphicsView_Post_Event, is_raster=True, parent=self
+            ),
+        }
 
     def _populate_methods(self):
         for method in METHODS:
@@ -109,6 +132,7 @@ class LandslideTab(QtCore.QObject):
         )
         self.ui.Button_Detect.clicked.connect(self.run_detection)
         self.ui.Button_Save.clicked.connect(self.save_result)
+        self.progress.cancelRequested.connect(self._cancel_detection)
 
     # ------------------------------------------------------------------
     # Detection method
@@ -146,50 +170,32 @@ class LandslideTab(QtCore.QObject):
         filename, _ = QFileDialog.getOpenFileName(self._window, title, "", file_filter)
         return filename
 
+    # Previews load in the background: the path is in at once, the pictures
+    # follow, and the tab stays usable meanwhile.
     def _select_lulc_file(self):
         filename = self._open_file("Select LULC Shapefile", "Shapefiles (*.shp)")
         if filename:
             self.ui.PTE_ROI.setPlainText(filename)
-            render_preview(filename, self.ui.GraphicsView_ROI, is_raster=False)
+            self._previews["lulc"].load(filename)
 
     def _select_dem_file(self):
         filename = self._open_file("Select DEM", "Tiff (*.tif)")
         if filename:
             self.ui.PTE_DEM.setPlainText(filename)
-            render_preview(filename, self.ui.GraphicsView_DEM_2, is_raster=True)
-            self._preview_slope(filename)
+            self._previews["dem"].load(filename)
+            self._previews["slope"].load(filename)
 
     def _select_pre_event_file(self):
         filename = self._open_file("Select Pre-Event", "Tiff (*.tif)")
         if filename:
             self.ui.PTE_Sentinel_2_Pre_Event.setPlainText(filename)
-            render_preview(filename, self.ui.GraphicsView_Pre_Event, is_raster=True)
+            self._previews["pre_event"].load(filename)
 
     def _select_post_event_file(self):
         filename = self._open_file("Select Post-Event", "Tiff (*.tif)")
         if filename:
             self.ui.PTE_Sentinel_2_Post_Event.setPlainText(filename)
-            render_preview(filename, self.ui.GraphicsView_Post_Event, is_raster=True)
-
-    def _preview_slope(self, dem_path):
-        """Derive a temporary slope raster with QGIS's native algorithm and show it."""
-        import processing
-
-        QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
-        try:
-            result = processing.run(
-                "native:slope",
-                {"INPUT": dem_path, "Z_FACTOR": 1.0, "OUTPUT": "TEMPORARY_OUTPUT"},
-            )
-            render_preview(result["OUTPUT"], self.ui.GraphicsView_Slope, is_raster=True)
-        except Exception as e:
-            QMessageBox.warning(
-                self._window,
-                "Preview Error",
-                f"Could not generate Slope preview:\n{str(e)}",
-            )
-        finally:
-            QtWidgets.QApplication.restoreOverrideCursor()
+            self._previews["post_event"].load(filename)
 
     # ------------------------------------------------------------------
     # Detection
@@ -264,36 +270,76 @@ class LandslideTab(QtCore.QObject):
             return False
         return True
 
+    @property
+    def is_detecting(self):
+        return self._run is not None
+
     def run_detection(self):
+        """Start the worker and return; the result arrives through signals."""
+        if self.is_detecting:
+            return
         request = self._build_request()
         if request is None:
             return
 
-        output_path = new_result_path(request.method)
-        command = build_detection_command(self._venv_python, request, output_path)
-        # The basemap alone until the new result is in.
-        self.result_map.clear()
-
-        QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
         try:
-            process = subprocess.run(
-                command,
-                capture_output=True,
-                env=detection_environment(),
-                **pu.subprocess_kwargs(),
+            output_path = new_result_path(request.method)
+        except OSError as e:
+            QMessageBox.critical(
+                self._window, "System Error", f"Could not create the result file:\n{e}"
             )
-            if process.returncode != 0:
-                QMessageBox.critical(
-                    self._window, "Error", f"Process failed.\n{process.stderr}"
-                )
-                return
-            self._show_result(process.stdout, request.method)
-        except Exception as e:
-            QMessageBox.critical(self._window, "System Error", str(e))
-        finally:
-            QtWidgets.QApplication.restoreOverrideCursor()
+            return
+        command = build_detection_command(self._venv_python, request, output_path)
+        # An empty map until the new result is in.
+        self.result_map.clear()
+        selection = self.roi.selection()
 
-    def _show_result(self, stdout, method):
+        run = DetectionRun(command, detection_environment(), parent=self)
+        run.stage.connect(self.progress.set_stage)
+        run.succeeded.connect(
+            partial(self._detection_succeeded, request.method, selection)
+        )
+        run.failed.connect(self._detection_failed)
+        run.cancelled.connect(self._end_detection)
+        self._run = run
+        self._set_detecting(True)
+        self.progress.start(request.method.label)
+        run.start()
+
+    def shutdown(self):
+        """Stop a running detection, without dialogs: the window is closing."""
+        for loader in self._previews.values():
+            loader.cancel()
+        if self._run is not None:
+            self._run.stop()
+        self._end_detection()
+
+    def _cancel_detection(self):
+        if self._run is not None:
+            self._run.cancel()
+
+    def _set_detecting(self, is_detecting):
+        # The rest of the tab stays usable: the run has its inputs already.
+        self.ui.Button_Detect.setEnabled(not is_detecting)
+        self.ui.Button_Save.setEnabled(not is_detecting)
+
+    def _end_detection(self):
+        """Back to idle; before any dialog, so none opens over the spinner."""
+        self.progress.stop()
+        self._set_detecting(False)
+        if self._run is not None:
+            self._run.deleteLater()
+            self._run = None
+
+    def _detection_succeeded(self, method, selection, stdout):
+        self._end_detection()
+        self._show_result(stdout, method, selection)
+
+    def _detection_failed(self, message):
+        self._end_detection()
+        QMessageBox.critical(self._window, "Error", message)
+
+    def _show_result(self, stdout, method, selection):
         try:
             result = parse_worker_result(stdout)
         except ValueError:
@@ -320,14 +366,20 @@ class LandslideTab(QtCore.QObject):
         self._result_path = mask_path
         self._result_method = method
 
-        if mask_path and os.path.exists(mask_path):
-            if not self.result_map.show_mask(mask_path):
-                QMessageBox.warning(
-                    self._window,
-                    "Result Map",
-                    f"QGIS could not read the result to display it:\n{mask_path}",
-                )
-            add_raster_layer(mask_path, f"Landslide Result ({method.label})")
+        if not mask_path or not os.path.exists(mask_path):
+            QMessageBox.warning(
+                self._window,
+                "Result Map",
+                f"The detection finished, but its result is missing:\n{mask_path}",
+            )
+            return
+        if not self.result_map.show_mask(mask_path, selection):
+            QMessageBox.warning(
+                self._window,
+                "Result Map",
+                f"QGIS could not read the result to display it:\n{mask_path}",
+            )
+        add_raster_layer(mask_path, f"Landslide Result ({method.label})")
 
     def save_result(self):
         if not self._result_path or not os.path.exists(self._result_path):

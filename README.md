@@ -53,7 +53,7 @@ programs**, only its Python environment.
 | **File Inputs** | DEM (`.tif`), LULC shapefile (`.shp`), pre-event Sentinel-2 image (`.tif`, Otsu and Ensemble only), post-event Sentinel-2 image (`.tif`) |
 | **Region of Interest** | Admin-boundary picker (province / municipality) from `roi_data/` |
 | **Input Previews** | Pre-event image (Otsu and Ensemble only), post-event image, DEM, slope (computed with QGIS Processing) and LULC |
-| **Final Landslide Result** | Map of the detected mask (red) over an Esri World Imagery satellite basemap; drag to pan, scroll to zoom. **DETECT** and **SAVE** sit below the inputs. |
+| **Final Landslide Result** | Empty until a run succeeds. Then the detected mask (red) over Google Satellite imagery (the source HCMGIS adds), shown only inside the result's boundary (the chosen region, cut to the area the result covers, outlined in yellow); drag to pan, scroll to zoom. **DETECT** and **SAVE** sit below the inputs. |
 
 | Algorithm | How it detects | Needs |
 |---|---|---|
@@ -80,7 +80,7 @@ Maps earthquake-induced landslide hazard, then optionally routes the debris.
 | Group | Contents |
 |---|---|
 | **Parameters** | DEM plus one raster each for Bulk Density, Clay, Sand, Silt, Slope, Peak Ground Acceleration (PGA), Precipitation, Soil Thickness, Soil Type / Lithology and Contributing Factor. **NDVI** is optional and is read only by the depositional-zone model. Each can be a loaded map layer or a file picked with `…`. |
-| **PINN Model** | Choice of model from `model/pinn_models.json`: *Earthquake Induced*, *Rainfall-aware EIL*, or *Grid Model v2-9 (25 m cells)* |
+| **PINN Model** | Choice of model from `model/pinn_models.json`: *Earthquake Induced*, *Rainfall-aware EIL*, *Grid Model v2-9, primary data (25 m cells)*, or *Grid Model v2-9, legacy data (25 m cells)* |
 | **Clip Results to Region of Interest** | Optional: clips the layers added to the map to one admin unit (`*_ROI` files) |
 | **Slope Unit Tuning** | Max Iteration (currently not read: the engine is pinned to 1 iteration in `eil/params.py`) |
 | **Output Setup** | Output folder (defaults to the DEM's folder) and *Automatically load results into map* |
@@ -107,6 +107,24 @@ zonal statistics. `grid_inference.py` resamples every input onto the model's
 grid and predicts each cell. Depositional routing is skipped, with an
 explanation in the log, when MPI or the routing engine is missing. The hazard
 map still completes.
+
+The grid route prepares the inputs the way mlprep built the training grid
+(`scripts/align_rasters_to_dem.py` + `finalize_grid_dataset.py`):
+
+- **Units** (`py_files/units.py`, a copy of mlprep's): the **Precipitation**
+  raster must be in **mm/hr** and the **Soil Thickness** raster in **cm**. The run
+  stops before predicting if they look like mm/month or metres; otherwise they
+  are converted to the model's mm/month (× 720) and m (× 0.01). Bulk density
+  stays in cg/cm³ (the model converts it).
+- **Resampling** (`pinn_grid/align.py`): average for rasters finer than the cell,
+  bilinear for coarser ones (degree rasters such as IMERG are compared in
+  metres), majority for soil type. Precipitation and soil thickness get a 3-pixel
+  edge fill first; a NaN with no nodata tag counts as a gap.
+- **Soil-type codes**: a JSON `{"codes": {"<code>": "<soil-map name>"}}` named
+  `<soil raster stem>.recode.json` beside the Soil Type raster (e.g.
+  `SoilType_AgN.recode.json`) overrides the model folder's
+  `soil_type_recode.json` (North Cotabato codes). Codes in neither become
+  *Undifferentiated*, with a warning in the log.
 
 #### 3. Dependencies — `dependency_panel.py`
 

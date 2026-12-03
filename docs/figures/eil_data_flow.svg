@@ -1,0 +1,76 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="760" viewBox="0 32 760 760" role="img" aria-label="EIL data flow: two prediction paths merge before optional depositional routing" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="11.5">
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M0 0L10 5L0 10z" fill="#9b9b93"/>
+    </marker>
+  </defs>
+  <rect x="0" y="32" width="760" height="760" fill="#ffffff"/>
+
+  <g fill="none" stroke="#9b9b93" stroke-width="1.25">
+    <path d="M380 112V136" marker-end="url(#arrow)"/>
+    <path d="M300 168H190V216" marker-end="url(#arrow)"/>
+    <path d="M460 168H570V216" marker-end="url(#arrow)"/>
+    <path d="M190 288V312" marker-end="url(#arrow)"/>
+    <path d="M190 368V392" marker-end="url(#arrow)"/>
+    <path d="M190 464V496" marker-end="url(#arrow)"/>
+    <path d="M570 304V496" marker-end="url(#arrow)"/>
+    <path d="M380 568V592" marker-end="url(#arrow)"/>
+    <path d="M476 624H560" marker-end="url(#arrow)"/>
+    <path d="M380 656V680" marker-end="url(#arrow)"/>
+
+    <rect x="180" y="56" width="400" height="56" rx="8"/>
+    <polygon points="300,168 380,136 460,168 380,200"/>
+    <rect x="40" y="216" width="300" height="72" rx="8"/>
+    <rect x="40" y="312" width="300" height="56" rx="8"/>
+    <rect x="40" y="392" width="300" height="72" rx="8"/>
+    <rect x="420" y="216" width="300" height="88" rx="8"/>
+    <rect x="180" y="496" width="400" height="72" rx="8"/>
+    <polygon points="284,624 380,592 476,624 380,656"/>
+    <rect x="560" y="596" width="160" height="56" rx="8"/>
+    <rect x="40" y="680" width="680" height="88" rx="8"/>
+  </g>
+
+  <g fill="#1a1a1a">
+    <text x="380" y="80" text-anchor="middle" font-size="13" font-weight="600">Run request</text>
+    <text x="380" y="172" text-anchor="middle" font-size="13">Model kind?</text>
+
+    <text x="52" y="240" font-size="13" font-weight="600">Go zonal engine</text>
+    <text x="52" y="256">Slope units + zonal stats per unit</text>
+
+    <text x="52" y="336" font-size="13" font-weight="600">Seam cleanup</text>
+    <text x="52" y="352">QGIS Processing, on the main thread</text>
+
+    <text x="52" y="416" font-size="13" font-weight="600">pinn_inference.py</text>
+    <text x="52" y="432">Predicts hazard per slope unit</text>
+
+    <text x="432" y="240" font-size="13" font-weight="600">grid_inference.py</text>
+    <text x="432" y="256">Resamples every input to 25 m cells</text>
+    <text x="432" y="272">Predicts every cell</text>
+
+    <text x="192" y="520" font-size="13" font-weight="600">Map + dashboard</text>
+    <text x="192" y="536">Clip to the ROI, load layers into the map</text>
+    <text x="192" y="552">Top 10 municipalities by High-hazard units</text>
+
+    <text x="380" y="628" text-anchor="middle" font-size="13">Routing possible?</text>
+    <text x="640" y="620" text-anchor="middle" font-size="13" font-weight="600">Hazard map only</text>
+
+    <text x="52" y="704" font-size="13" font-weight="600">Depositional routing</text>
+    <text x="52" y="720">TauDEM hydrology → ML-DFI predictors → ML-DFI model → Step 0 alpha</text>
+    <text x="52" y="736">→ FoS source refinement → engine inputs → C++/MPI routing → Step 5 cleanup</text>
+  </g>
+
+  <g fill="#5f5f5a">
+    <text x="380" y="97" text-anchor="middle">DEM + 10 rasters, optional NDVI, model, ROI</text>
+    <text x="245" y="160" text-anchor="middle">slope units</text>
+    <text x="515" y="160" text-anchor="middle">grid</text>
+    <text x="52" y="272">output: Merged_PINN_Features.gpkg</text>
+    <text x="52" y="448">output: hazard GPKG + 5 rasters, incl. FoS</text>
+    <text x="432" y="288">output: hazard raster, FoS, tallies</text>
+    <text x="40" y="618">Needs NDVI, a FoS raster,</text>
+    <text x="40" y="634">TauDEM, mpiexec, the router</text>
+    <text x="518" y="616" text-anchor="middle">no</text>
+    <text x="390" y="672">yes</text>
+    <text x="640" y="636" text-anchor="middle">skip reason logged</text>
+    <text x="52" y="752">output: PostDep_DepZone.tif, Initial_DepZone.tif, ML_DFI_Depositional_Zone.tif</text>
+  </g>
+</svg>

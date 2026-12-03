@@ -38,12 +38,14 @@ class TestBundledConfig:
         assert [m.name for m in catalog.models] == [
             "Earthquake Induced Model",
             "Rainfall-aware EIL Model",
-            "Grid Model v2-9 (25 m cells)",
+            "Grid Model v2-9, primary data (25 m cells)",
+            "Grid Model v2-9, legacy data (25 m cells)",
         ]
 
-    def test_the_grid_model_ships_all_five_folds(self):
+    @pytest.mark.parametrize("model_id", ["grid-v2-9-primary", "grid-v2-9"])
+    def test_the_grid_model_ships_all_five_folds(self, model_id):
         # Act
-        model = pinn_models.load_catalog(paths.PINN_MODEL_CONFIG).find("grid-v2-9")
+        model = pinn_models.load_catalog(paths.PINN_MODEL_CONFIG).find(model_id)
 
         # Assert
         assert model.is_grid and model.is_available
@@ -52,6 +54,7 @@ class TestBundledConfig:
             assert os.path.isfile(os.path.join(model.path, f"fold-{fold}-model-v3.keras"))
             assert os.path.isfile(os.path.join(
                 model.path, f"v1_cotabato_transforms_fold{fold}.json"))
+        assert os.path.isfile(os.path.join(model.path, "soil_type_recode.json"))
 
     def test_defaults_to_the_model_used_before_the_switcher(self):
         # Act

@@ -8,8 +8,9 @@ to the DEM's extent without one -- and detects landslides on it with:
     cnn       the Keras segmentation model in model_lsi/
     ensemble  the cells both flag
 
-Land cover from the optional LULC shapefile is then cleared. Prints one JSON
-status object as the last line.
+Land cover from the optional LULC shapefile is then cleared. Prints a
+"STAGE: ..." line as it reaches each step, and one JSON status object as the
+last line.
 
     python landslide_worker.py --method otsu --dem dem.tif --before pre.tif \\
         --after post.tif --output mask.tif
@@ -38,6 +39,10 @@ import landslide_masks as lm  # noqa: E402
 os.environ["TF_CPP_MIN_LOG_LEVEL"] = "2"
 
 OTSU, CNN, ENSEMBLE = "otsu", "cnn", "ensemble"
+
+# Progress lines the plugin shows while detection runs. Must match
+# STAGE_PREFIX in landslide/detection.py.
+STAGE_PREFIX = "STAGE:"
 METHODS = (OTSU, CNN, ENSEMBLE)
 
 # CNN
@@ -82,6 +87,11 @@ def _stage(label, step, *args):
         return step(*args)
     except Exception as e:
         raise RuntimeError(f"{label}: {e}") from e
+
+
+def report_stage(message):
+    """Tells the plugin which step is running; flushed so it shows at once."""
+    print(f"{STAGE_PREFIX} {message}", flush=True)
 
 
 def _given(path):
@@ -334,12 +344,14 @@ def write_mask(path, mask, grid):
 # ----------------------------------------------------------------------
 def detection_mask(args, grid, roi_geom, roi_crs):
     def otsu():
+        report_stage("Running Otsu change detection")
         return _stage(
             "Otsu Detection Error",
             otsu_mask, grid, args.before, args.dem, roi_geom, roi_crs,
         )
 
     def cnn():
+        report_stage("Running the CNN model")
         return _stage(
             "AI Inference Error",
             cnn_mask, grid, args.dem, args.model_path, args.stats_path,
@@ -353,9 +365,11 @@ def detection_mask(args, grid, roi_geom, roi_crs):
 
 
 def run(args):
+    report_stage("Loading the region of interest")
     roi_geom, roi_crs = _stage(
         "ROI Loading Error", load_roi, args.roi_path, args.filter_col, args.filter_val
     )
+    report_stage("Reading the post-event image")
     grid = _stage(
         "Post-Event Reading Error",
         read_post_event, args.after, args.dem, roi_geom, roi_crs,
@@ -364,11 +378,13 @@ def run(args):
 
     # LULC only refines the result; a bad shapefile should not discard it.
     warnings = []
+    report_stage("Clearing excluded land cover")
     try:
         mask = apply_lulc_mask(mask, args.lulc, grid)
     except Exception as e:
         warnings.append(f"LULC masking skipped: {e}")
 
+    report_stage("Writing the result")
     write_mask(args.output, mask, grid)
     return {
         "status": "success",

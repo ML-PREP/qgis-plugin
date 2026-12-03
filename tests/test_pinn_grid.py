@@ -23,10 +23,13 @@ RECODE = {45: "Undifferentiated", 451: "Sandy Clay Loam", 448: "Clay"}
 
 
 def _columns(n, **overrides):
-    """One value per input for `n` cells, every cell predictable."""
+    """One value per input for `n` cells, every cell predictable.
+
+    Prc and SoilThc are in their source units (mm/hr, cm), as the gridded rasters are.
+    """
     base = {
         "Elev": 500.0, "Slope": 25.0, "BUK": 112.0, "Clay": 300.0, "Sand": 400.0,
-        "Silt": 300.0, "Prc": 150.0, "SoilThc": 10.0, "ContributingFactor": 400.0,
+        "Silt": 300.0, "Prc": 0.3, "SoilThc": 1200.0, "ContributingFactor": 400.0,
         "PGA2": 0.3, "type": 451.0,
     }
     return {name: np.full(n, overrides.get(name, value), dtype=float)
@@ -83,6 +86,62 @@ class TestModelFrame:
         assert frame["soil_type_idx"].tolist() == [6.0] * 3
         # Bulk density stays in cg/cm3: the model converts it itself.
         assert frame["BUK_mean"].tolist() == [112.0] * 3
+
+    def test_precipitation_and_thickness_become_model_units(self):
+        # Act -- 0.3 mm/hr and 1200 cm, as gridded from the source rasters.
+        frame, _unknown = features.model_frame(_columns(2), RECODE)
+
+        # Assert -- mm/month (720 h month) and metres, as the model was trained on.
+        np.testing.assert_allclose(frame["Prc_mean"], [216.0, 216.0], rtol=1e-6)
+        np.testing.assert_allclose(frame["SoilThc_mean"], [12.0, 12.0], rtol=1e-6)
+
+
+class TestSoilRecodePath:
+    def _touch(self, path):
+        path.write_text('{"codes": {}}', encoding="utf-8")
+        return str(path)
+
+    def test_falls_back_to_the_models_recode(self, tmp_path):
+        model_dir = tmp_path / "model"
+        model_dir.mkdir()
+        model_recode = self._touch(model_dir / features.SOIL_RECODE_FILE)
+
+        got = features.soil_recode_path(str(model_dir), str(tmp_path / "SoilType.tif"))
+
+        assert got == model_recode
+
+    def test_a_recode_beside_the_soil_raster_overrides_the_models(self, tmp_path):
+        # Arrange -- an area with its own soil map ships SoilType_AgN.recode.json.
+        model_dir = tmp_path / "model"
+        model_dir.mkdir()
+        self._touch(model_dir / features.SOIL_RECODE_FILE)
+        sidecar = self._touch(tmp_path / "SoilType_AgN.recode.json")
+
+        # Act
+        got = features.soil_recode_path(str(model_dir), str(tmp_path / "SoilType_AgN.tif"))
+
+        # Assert
+        assert got == sidecar
+
+    def test_an_explicit_recode_wins(self, tmp_path):
+        model_dir = tmp_path / "model"
+        model_dir.mkdir()
+        self._touch(tmp_path / "SoilType.recode.json")
+        explicit = self._touch(tmp_path / "chosen.json")
+
+        got = features.soil_recode_path(str(model_dir), str(tmp_path / "SoilType.tif"), explicit)
+
+        assert got == explicit
+
+    def test_a_missing_explicit_recode_is_an_error(self, tmp_path):
+        with pytest.raises(FileNotFoundError, match="nope.json"):
+            features.soil_recode_path(str(tmp_path), str(tmp_path / "SoilType.tif"),
+                                      str(tmp_path / "nope.json"))
+
+    def test_no_recode_anywhere_is_an_error_before_gridding(self, tmp_path):
+        # No --soil-recode, no sidecar, no model file: fail now, not after gridding.
+        with pytest.raises(FileNotFoundError, match="recode.json"):
+            features.soil_recode_path(str(tmp_path), str(tmp_path / "SoilType.tif"))
 
 
 class TestHazardClasses:
@@ -159,6 +218,91 @@ class TestAlign:
             assert src.read(1).tolist() == [[25.0]]
         with rio.open(out["type"]) as src:
             assert src.read(1).tolist() == [[451.0]]
+
+    def test_a_degree_raster_coarser_than_the_cell_is_bilinear(self, rio, tmp_path):
+        # Arrange -- IMERG-like precipitation: 0.09 deg (about 10 km) in EPSG:4326.
+        from pinn_grid import align
+        from rasterio.enums import Resampling
+
+        coarse = _write(rio, tmp_path / "prc.tif", np.ones((3, 3), "float32"),
+                        crs="EPSG:4326", res=0.09)
+        fine = _write(rio, tmp_path / "fine.tif", np.ones((3, 3), "float32"),
+                      crs="EPSG:4326", res=0.0001)
+
+        # Act / Assert -- 0.09 deg must not be read as 0.09 m (finer than the cell).
+        assert align.resampling_for("Prc", coarse, 25.0) == Resampling.bilinear
+        assert align.resampling_for("Prc", fine, 25.0) == Resampling.average
+
+    def test_precipitation_and_thickness_edge_gaps_are_filled(self, rio, tmp_path):
+        # Arrange -- the last column is nodata in both rasters; grid cell = source pixel.
+        from pinn_grid import align
+
+        data = np.full((4, 4), 0.3, "float32")
+        data[:, 3] = -9999.0
+        dem = _write(rio, tmp_path / "dem.tif", np.ones((4, 4), "float32"))
+        prc = _write(rio, tmp_path / "prc.tif", data)
+        slope = _write(rio, tmp_path / "slope.tif", data)
+        grid = align.read_grid(dem, 5.0)
+        out_dir = tmp_path / "g"   # apart from the sources: Prc.tif vs prc.tif on macOS
+        out_dir.mkdir()
+
+        # Act
+        out = align.grid_inputs({"Prc": prc, "Slope": slope}, grid, str(out_dir), 2, 16)
+
+        # Assert -- Prc filled from its neighbours (<= 3 px); Slope is not filled.
+        with rio.open(out["Prc"]) as src:
+            assert not src.read(1, masked=True).mask.any()
+        with rio.open(out["Slope"]) as src:
+            assert src.read(1, masked=True).mask[:, 3].all()
+        # The source-resolution filled copy is a temporary, not an output.
+        assert sorted(os.listdir(out_dir)) == ["Prc.tif", "Slope.tif"]
+
+    def test_nan_without_a_nodata_tag_counts_as_a_gap(self, rio, tmp_path):
+        # Arrange -- like AGN_mean_precip.tif: NaN pixels and no nodata tag.
+        from pinn_grid import align
+
+        data = np.full((4, 4), 0.3, "float32")
+        data[0, 0] = np.nan
+        dem = _write(rio, tmp_path / "dem.tif", np.ones((4, 4), "float32"))
+        prc = _write(rio, tmp_path / "prc.tif", data, nodata=None)
+        grid = align.read_grid(dem, 5.0)
+        out_dir = tmp_path / "g"
+        out_dir.mkdir()
+
+        # Act
+        out = align.grid_inputs({"Prc": prc}, grid, str(out_dir), 2, 16)
+
+        # Assert
+        with rio.open(out["Prc"]) as src:
+            values = src.read(1, masked=True)
+        assert not values.mask.any()
+        assert np.isfinite(values).all()
+        assert values[0, 0] == pytest.approx(0.3)
+
+
+class TestSourceUnits:
+    def _grid(self, rio, tmp_path, prc, thickness):
+        paths = {}
+        for name, value in (("Prc", prc), ("SoilThc", thickness)):
+            paths[name] = _write(rio, tmp_path / f"{name}.tif", np.full((2, 2), value, "float32"))
+        return paths
+
+    def test_mm_hr_precipitation_and_cm_thickness_pass(self, rio, tmp_path):
+        from pinn_grid import align
+
+        align.check_source_units(self._grid(rio, tmp_path, prc=0.3, thickness=1200.0))
+
+    def test_legacy_mm_month_precipitation_is_refused(self, rio, tmp_path):
+        from pinn_grid import align
+
+        with pytest.raises(ValueError, match="Prc_mean.*mm/hr"):
+            align.check_source_units(self._grid(rio, tmp_path, prc=180.0, thickness=1200.0))
+
+    def test_legacy_metre_thickness_is_refused(self, rio, tmp_path):
+        from pinn_grid import align
+
+        with pytest.raises(ValueError, match="SoilThc_mean.*cm"):
+            align.check_source_units(self._grid(rio, tmp_path, prc=0.3, thickness=12.0))
 
 
 class TestHazardTally:

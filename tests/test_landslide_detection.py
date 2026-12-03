@@ -153,3 +153,49 @@ class TestParseWorkerResult:
     def test_non_json_tail_raises(self):
         with pytest.raises(json.JSONDecodeError):
             detection.parse_worker_result("Traceback ...\nBoom")
+
+    def test_stage_lines_before_the_result_are_ignored(self):
+        stdout = (
+            "STAGE: Reading the post-event image\n"
+            + json.dumps({"status": "success"})
+            + "\n"
+        )
+        assert detection.parse_worker_result(stdout) == {"status": "success"}
+
+
+class TestStageFromLine:
+    def test_reads_the_stage_a_worker_reports(self):
+        # Act
+        stage = detection.stage_from_line("STAGE: Reading the post-event image")
+
+        # Assert
+        assert stage == "Reading the post-event image"
+
+    def test_ignores_surrounding_whitespace_and_carriage_returns(self):
+        assert detection.stage_from_line("STAGE:   Running the CNN \r") == (
+            "Running the CNN"
+        )
+
+    @pytest.mark.parametrize(
+        "line", ["", '{"status": "success"}', "Traceback ...", "STAGE:", "STAGE:  "]
+    )
+    def test_other_lines_are_not_stages(self, line):
+        assert detection.stage_from_line(line) is None
+
+    def test_prefix_matches_the_one_the_worker_prints(self):
+        # The worker runs in its own virtualenv and cannot import the plugin.
+        with open(paths.LANDSLIDE_WORKER_SCRIPT, encoding="utf-8") as f:
+            source = f.read()
+        assert f'STAGE_PREFIX = "{detection.STAGE_PREFIX}"' in source
+
+
+class TestElapsedText:
+    @pytest.mark.parametrize(
+        "seconds, text",
+        [(0, "0:00"), (9, "0:09"), (75, "1:15"), (3599, "59:59"), (3725, "1:02:05")],
+    )
+    def test_minutes_and_seconds_then_hours(self, seconds, text):
+        assert detection.elapsed_text(seconds) == text
+
+    def test_negative_time_reads_as_zero(self):
+        assert detection.elapsed_text(-3) == "0:00"

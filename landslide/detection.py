@@ -12,6 +12,13 @@ ENSEMBLE = "ensemble"
 OTSU = "otsu"
 CNN = "cnn"
 
+# The worker prints "STAGE: <what it is doing>" as it reaches each step. Must
+# match STAGE_PREFIX in landslide_worker.py, which cannot import the plugin.
+STAGE_PREFIX = "STAGE:"
+
+SECONDS_PER_MINUTE = 60
+SECONDS_PER_HOUR = 3600
+
 
 @dataclass(frozen=True)
 class DetectionMethod:
@@ -116,7 +123,28 @@ def detection_environment(environ=None, platform=sys.platform, prefix=sys.prefix
     return env
 
 
+def stage_from_line(line):
+    """The step a worker output line reports, or None if it reports none."""
+    text = line.strip()
+    if not text.startswith(STAGE_PREFIX):
+        return None
+    return text[len(STAGE_PREFIX) :].strip() or None
+
+
+def elapsed_text(seconds):
+    """`seconds` as m:ss, or h:mm:ss from an hour on."""
+    total = max(0, int(seconds))
+    hours, rest = divmod(total, SECONDS_PER_HOUR)
+    minutes, secs = divmod(rest, SECONDS_PER_MINUTE)
+    if hours:
+        return f"{hours}:{minutes:02d}:{secs:02d}"
+    return f"{minutes}:{secs:02d}"
+
+
 def parse_worker_result(stdout):
-    """The worker's final JSON status line. Raises json.JSONDecodeError."""
+    """The worker's final JSON status line. Raises json.JSONDecodeError.
+
+    STAGE lines come before it, so only the last line is read.
+    """
     lines = stdout.strip().split("\n")
     return json.loads(lines[-1] if lines else "")

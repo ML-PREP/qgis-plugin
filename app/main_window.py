@@ -64,6 +64,13 @@ class UnifiedPluginDialog(QMainWindow):
             SETUP_CHECK_DELAY_MS, self.check_and_setup_environments
         )
 
+    def closeEvent(self, event):
+        # The window is deleted on close; a detection still running would
+        # report to a tab that no longer exists.
+        if self.landslide is not None:
+            self.landslide.shutdown()
+        super().closeEvent(event)
+
     def _build_feature_tabs(self, roi_dir):
         boundaries = admin_boundaries(roi_dir)
         self.landslide = LandslideTab(self, boundaries)

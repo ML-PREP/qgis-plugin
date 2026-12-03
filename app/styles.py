@@ -16,6 +16,7 @@ MASTER_STYLESHEET = """
     QLabel#Lable_Landslide { color: black; font: 700 16pt "Arial"; }
 
     QPushButton#Button_Detect, QPushButton#Button_Save { font-family: montserrat; border: 1px solid #3a3a3a; border-radius: 6px; background-color: #ffffff; color: black; padding: 6px 14px; font-weight: bold; font-size: 10px; min-height: 10px; min-width: 55px; }
+    QPushButton#Button_Detect:disabled, QPushButton#Button_Save:disabled { color: #9a9a9a; border-color: #b8b8b8; background-color: #ececec; }
     QComboBox#ComboBox_ROI_Level, QComboBox#ComboBox_ROI_Name { border: 1px solid #3a3a3a; border-radius: 6px; padding: 4px 10px; background-color: #D5D5D5; color: black; font-size: 11px; min-height: 25px; }
     QLineEdit#LineEdit_Search { border: 1px solid #3a3a3a; border-radius: 6px; padding: 4px 10px; background-color: #ffffff; color: black; font-size: 11px; min-height: 25px; }
 

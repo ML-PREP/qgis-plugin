@@ -109,7 +109,8 @@ def test_model_runs_on_pipeline_output(model, tmp_path):
 
 
 # One raster per EIL input on a 5 m grid (60 x 60 cells of 25 m), in the units
-# the Cotabato inputs come in: SoilGrids g/kg and cg/cm3, soil-map codes.
+# the Cotabato inputs come in: SoilGrids g/kg and cg/cm3, soil-map codes, and the
+# source-unit rule (py_files/units.py): precipitation mm/hr, soil thickness cm.
 GRID_FIXTURE_SCRIPT = r"""
 import os, sys
 import numpy as np, rasterio
@@ -129,7 +130,7 @@ write("Elev", field(100, 1800))
 write("Slope", field(5, 45))
 write("BUK", field(80, 140))
 write("Clay", field(150, 450)); write("Sand", field(150, 450)); write("Silt", field(150, 450))
-write("Prc", field(150, 320)); write("SoilThc", field(0.5, 3.0))
+write("Prc", field(0.2, 0.45)); write("SoilThc", field(50, 3000))
 write("ContributingFactor", field(1, 500)); write("PGA2", field(0.1, 0.6))
 codes = np.array([45, 451, 583, 448, 7777], "float32")
 write("type", codes[rng.integers(0, len(codes), (size, size))], nodata=0.0)
@@ -167,3 +168,36 @@ def test_grid_model_runs_on_eil_inputs(model, tmp_path):
     assert "PROGRESS 100" in completed.stdout
     # The unknown soil code 7777 falls back to Undifferentiated, loudly.
     assert "[7777]" in completed.stdout
+    # Precipitation and thickness were converted from mm/hr and cm.
+    assert "Prc_mean: mm/hr -> mm/month" in completed.stdout
+
+
+def test_grid_route_refuses_legacy_unit_precipitation(tmp_path):
+    # Arrange -- a mm/month precipitation raster, the pre-2026-11-16 convention.
+    model = next(m for m in GRID_MODELS if m.is_available)
+    subprocess.run([VENV_PYTHON, "-c", GRID_FIXTURE_SCRIPT, str(tmp_path)], check=True)
+    legacy = tmp_path / "Prc_mm_month.tif"
+    subprocess.run([VENV_PYTHON, "-c", (
+        "import sys, rasterio\n"
+        "with rasterio.open(sys.argv[1]) as s:\n"
+        "    p, d = s.profile, s.read(1) * 720\n"
+        "with rasterio.open(sys.argv[2], 'w', **p) as o:\n"
+        "    o.write(d, 1)\n"), str(tmp_path / "Prc.tif"), str(legacy)], check=True)
+    names = ("Elev", "Slope", "BUK", "Clay", "Sand", "Silt", "SoilThc",
+             "ContributingFactor", "PGA2", "type")
+    rasters = [arg for name in names
+               for arg in ("--raster", f"{name}={tmp_path / (name + '.tif')}")]
+
+    # Act
+    completed = subprocess.run(
+        [VENV_PYTHON, paths.GRID_SCRIPT, "--dem", str(tmp_path / "Elev.tif"),
+         "--model-dir", model.path, "--cell-size", str(model.cell_size_m),
+         "--output-dir", str(tmp_path / "out"), *rasters, "--raster", f"Prc={legacy}"],
+        capture_output=True, text=True, cwd=str(tmp_path), timeout=RUN_TIMEOUT_S,
+        env=pu.tool_environment(),
+    )
+
+    # Assert -- stops before predicting, and says which unit it wants.
+    result = _result(completed.stdout)
+    assert result["status"] == "error"
+    assert "mm/hr" in result["message"]
